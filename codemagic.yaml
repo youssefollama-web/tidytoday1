@@ -2,7 +2,7 @@ workflows:
   android-release:
     name: TidyToday Android (test APK)
     max_build_duration: 30
-    instance_type: linux_x2
+    instance_type: linux
     environment:
       flutter: 3.24.5
       java: 17
@@ -18,7 +18,7 @@ workflows:
   ios-release:
     name: TidyToday iOS (App Store)
     max_build_duration: 60
-    instance_type: mac_mini_m2
+    instance_type: mac_mini_m1
     environment:
       flutter: 3.24.5
       xcode: latest
