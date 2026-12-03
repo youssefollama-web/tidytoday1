@@ -1,0 +1,7 @@
+.dart_tool/
+build/
+.packages
+.pub-cache/
+.pub/
+*.zip
+TidyToday-Laptop/

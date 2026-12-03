@@ -1,0 +1,33 @@
+workflows:
+  android-release:
+    name: TidyToday Android (test APK)
+    max_build_duration: 30
+    instance_type: linux_x2
+    environment:
+      flutter: 3.24.5
+      java: 17
+    scripts:
+      - name: Install dependencies
+        script: flutter pub get
+      - name: Analyze
+        script: flutter analyze
+      - name: Build release APK
+        script: flutter build apk --release
+    artifacts:
+      - build/app/outputs/flutter-apk/app-release.apk
+  ios-release:
+    name: TidyToday iOS (App Store)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      flutter: 3.24.5
+      xcode: latest
+    # Code signing is configured in the Codemagic UI once the user's
+    # Apple Developer account is connected (App Store Connect API key).
+    scripts:
+      - name: Install dependencies
+        script: flutter pub get
+      - name: Build iOS (unsigned until signing is configured)
+        script: flutter build ios --release --no-codesign
+    artifacts:
+      - build/ios/iphoneos/*.app
