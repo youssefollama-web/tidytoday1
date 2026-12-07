@@ -151,6 +151,7 @@ class Store extends ChangeNotifier {
   int reminderHour = 9;
   String themeChoice = 'system'; // 'system' | 'light' | 'dark'
   bool ratingPromptShown = false;
+  bool onboardingSeen = false;
   bool loaded = false;
   int _seq = 0;
 
@@ -178,6 +179,7 @@ class Store extends ChangeNotifier {
       reminderHour = j['reminderHour'] ?? 9;
       themeChoice = j['themeChoice'] ?? 'system';
       ratingPromptShown = j['ratingPromptShown'] ?? false;
+      onboardingSeen = j['onboardingSeen'] ?? false;
     }
     loaded = true;
     notifyListeners();
@@ -197,6 +199,7 @@ class Store extends ChangeNotifier {
           'reminderHour': reminderHour,
           'themeChoice': themeChoice,
           'ratingPromptShown': ratingPromptShown,
+          'onboardingSeen': onboardingSeen,
         }));
   }
 
@@ -236,14 +239,26 @@ class Store extends ChangeNotifier {
         ('Clean door handles & switches', 14),
       ],
     };
-    // Stagger start dates so the whole home is not due on day one:
-    // each task starts as if last done a fraction of its interval ago.
+    // First-run dates are set by hand for a handful of tasks so the app
+    // opens alive — a few things due today, a couple already overdue —
+    // instead of an empty "All caught up!" screen. The value is how many
+    // days ago the task was last done: equal to its interval = due today,
+    // more than its interval = overdue by the difference.
+    const firstRunBack = <String, int>{
+      'Take out the trash': 3, // every 3 days -> due today
+      'Clean the sink': 3, // every 3 days -> due today
+      'Tidy & declutter': 3, // every 3 days -> due today
+      'Clean the toilet': 5, // every 4 days -> 1 day overdue
+      'Wipe counters & stove': 4, // every 2 days -> 2 days overdue
+    };
+    // Every other task is staggered into the future, as if last done a
+    // fraction of its interval ago, so the whole home is not due at once.
     var i = 0;
     seed.forEach((roomName, roomTasks) {
       final room = Room(_newId(), roomName);
       rooms.add(room);
       for (final (name, days) in roomTasks) {
-        final back = (i * 3) % days;
+        final back = firstRunBack[name] ?? (i * 3) % days;
         tasks.add(CleanTask(_newId(), room.id, name, days,
             DateTime.now().subtract(Duration(days: back))));
         i++;
@@ -313,6 +328,12 @@ class Store extends ChangeNotifier {
 
   Future<void> setPro(bool v) async {
     isPro = v;
+    await save();
+    notifyListeners();
+  }
+
+  Future<void> markOnboardingSeen() async {
+    onboardingSeen = true;
     await save();
     notifyListeners();
   }
@@ -392,7 +413,9 @@ class _TidyAppState extends State<TidyApp> {
         themeMode: store.themeMode,
         home: !store.loaded
             ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-            : HomeScreen(store: store),
+            : store.onboardingSeen
+                ? HomeScreen(store: store)
+                : OnboardingScreen(store: store),
       ),
     );
   }
@@ -417,6 +440,17 @@ class _HomeScreenState extends State<HomeScreen> {
     ];
     return Scaffold(
       body: pages[tab],
+      // One big, obvious way in: the same Add button on Today and My Home.
+      floatingActionButton: tab == 2
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: () => showAddTaskDialog(context, store),
+              backgroundColor: kBrandCoral,
+              foregroundColor: Colors.white,
+              icon: const Icon(Icons.add),
+              label: const Text('Add task',
+                  style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: tab,
         onDestinationSelected: (i) => setState(() => tab = i),
@@ -434,6 +468,203 @@ class _HomeScreenState extends State<HomeScreen> {
               selectedIcon: Icon(Icons.settings),
               label: 'Settings'),
         ],
+      ),
+    );
+  }
+}
+
+/// The one add-task flow, shared by the big + button (Today and My Home)
+/// and by each room's add icon in My Home. [initialRoomId] preselects a
+/// room; without it the picker starts on the first room.
+Future<void> showAddTaskDialog(BuildContext context, Store store,
+    {String? initialRoomId}) async {
+  if (store.rooms.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Add a room first — you will find it in My Home.')));
+    return;
+  }
+  final ctrl = TextEditingController();
+  var roomId = initialRoomId ?? store.rooms.first.id;
+  var days = 7;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (c) => StatefulBuilder(
+      builder: (c, setS) => AlertDialog(
+        title: const Text('Add a cleaning task'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          DropdownButtonFormField<String>(
+            value: roomId,
+            decoration: const InputDecoration(labelText: 'Room'),
+            items: store.rooms
+                .map((r) =>
+                    DropdownMenuItem(value: r.id, child: Text(r.name)))
+                .toList(),
+            onChanged: (v) => setS(() => roomId = v ?? roomId),
+          ),
+          TextField(
+              controller: ctrl,
+              autofocus: true,
+              decoration: const InputDecoration(labelText: 'Task name')),
+          const SizedBox(height: 12),
+          Row(children: [
+            const Text('Repeat every'),
+            const SizedBox(width: 8),
+            DropdownButton<int>(
+              value: days,
+              items: [1, 2, 3, 4, 5, 7, 10, 14, 21, 30, 60, 90]
+                  .map((d) =>
+                      DropdownMenuItem(value: d, child: Text('$d days')))
+                  .toList(),
+              onChanged: (v) => setS(() => days = v ?? 7),
+            ),
+          ]),
+        ]),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Add')),
+        ],
+      ),
+    ),
+  );
+  if (ok == true && ctrl.text.trim().isNotEmpty) {
+    await store.addTask(roomId, ctrl.text.trim(), days);
+  }
+}
+
+// ---------------------------------------------------------------- onboarding
+
+/// First-run walkthrough, shown once (Store.onboardingSeen). Three
+/// swipeable pages that teach the whole app: the Today list, the repeating
+/// schedule with free reminders, and the big + button.
+class OnboardingScreen extends StatefulWidget {
+  final Store store;
+  const OnboardingScreen({super.key, required this.store});
+  @override
+  State<OnboardingScreen> createState() => _OnboardingScreenState();
+}
+
+class _OnboardingScreenState extends State<OnboardingScreen> {
+  final _controller = PageController();
+  int _page = 0;
+
+  static const _pages = <(IconData, String, String)>[
+    (
+      Icons.cleaning_services,
+      'What needs cleaning today?',
+      'Today shows only what\'s due. Tap Done when you\'ve cleaned it — that\'s it.',
+    ),
+    (
+      Icons.notifications_active_outlined,
+      'It repeats on your schedule',
+      'Every task has its own rhythm — every 2 days, weekly, monthly. TidyToday reminds you, and reminders are free, forever.',
+    ),
+    (
+      Icons.add_task,
+      'Make it yours',
+      'Add your rooms and tasks with the big + button, and set each one to repeat as often as you like.',
+    ),
+  ];
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _finish() => widget.store.markOnboardingSeen();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final last = _page == _pages.length - 1;
+    return Scaffold(
+      body: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              child: PageView.builder(
+                controller: _controller,
+                itemCount: _pages.length,
+                onPageChanged: (i) => setState(() => _page = i),
+                itemBuilder: (context, i) {
+                  final (icon, title, body) = _pages[i];
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 32),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(28),
+                          decoration: const BoxDecoration(
+                            color: kBrandTeal,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(icon, size: 56, color: Colors.white),
+                        ),
+                        const SizedBox(height: 28),
+                        Text(title,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                fontSize: 24, fontWeight: FontWeight.w800)),
+                        const SizedBox(height: 12),
+                        Text(body,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                fontSize: 16,
+                                height: 1.4,
+                                color: scheme.onSurfaceVariant)),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                for (var i = 0; i < _pages.length; i++)
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 250),
+                    margin: const EdgeInsets.symmetric(horizontal: 4),
+                    width: i == _page ? 22 : 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: i == _page ? kBrandCoral : scheme.outlineVariant,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  TextButton(
+                    onPressed: _finish,
+                    child: const Text('Skip'),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                        backgroundColor: kBrandCoral,
+                        foregroundColor: Colors.white),
+                    onPressed: last
+                        ? _finish
+                        : () => _controller.nextPage(
+                            duration: const Duration(milliseconds: 300),
+                            curve: Curves.easeOut),
+                    child: Text(last ? 'Get started' : 'Next'),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -770,48 +1001,8 @@ class RoomsTab extends StatelessWidget {
     if (name != null && name.isNotEmpty) await store.addRoom(name);
   }
 
-  Future<void> _addTask(BuildContext context, String roomId) async {
-    final ctrl = TextEditingController();
-    var days = 7;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (c) => StatefulBuilder(
-        builder: (c, setS) => AlertDialog(
-          title: const Text('Add a cleaning task'),
-          content: Column(mainAxisSize: MainAxisSize.min, children: [
-            TextField(
-                controller: ctrl,
-                autofocus: true,
-                decoration: const InputDecoration(labelText: 'Task name')),
-            const SizedBox(height: 12),
-            Row(children: [
-              const Text('Repeat every'),
-              const SizedBox(width: 8),
-              DropdownButton<int>(
-                value: days,
-                items: [1, 2, 3, 4, 5, 7, 10, 14, 21, 30, 60, 90]
-                    .map((d) =>
-                        DropdownMenuItem(value: d, child: Text('$d days')))
-                    .toList(),
-                onChanged: (v) => setS(() => days = v ?? 7),
-              ),
-            ]),
-          ]),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(c, false),
-                child: const Text('Cancel')),
-            FilledButton(
-                onPressed: () => Navigator.pop(c, true),
-                child: const Text('Add')),
-          ],
-        ),
-      ),
-    );
-    if (ok == true && ctrl.text.trim().isNotEmpty) {
-      await store.addTask(roomId, ctrl.text.trim(), days);
-    }
-  }
+  Future<void> _addTask(BuildContext context, String roomId) =>
+      showAddTaskDialog(context, store, initialRoomId: roomId);
 }
 
 // ---------------------------------------------------------------- settings
