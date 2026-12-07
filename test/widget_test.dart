@@ -36,6 +36,71 @@ void main() {
     expect(counters.daysOverdue(DateTime.now()), 2);
   });
 
+  // Calendar projection: a task falls due on every day that is a whole
+  // number of intervals away from its next due date…
+  test('calendar projection: due days are whole intervals from next due',
+      () {
+    // Last done 1 Dec with a 7-day interval -> next due 8 Dec.
+    final t = CleanTask('p1', 'r1', 'Weekly task', 7, DateTime(2026, 12, 1));
+    expect(t.nextDue, DateTime(2026, 12, 8));
+    expect(t.isDueOn(DateTime(2026, 12, 8)), isTrue); // the day itself
+    expect(t.isDueOn(DateTime(2026, 12, 15)), isTrue); // one interval on
+    expect(t.isDueOn(DateTime(2026, 12, 29)), isTrue); // three intervals on
+    expect(t.isDueOn(DateTime(2026, 12, 9)), isFalse);
+    expect(t.isDueOn(DateTime(2026, 12, 7)), isFalse);
+  });
+
+  // …in both directions, so earlier days of the month are populated too.
+  test('calendar projection: past days project backwards from next due',
+      () {
+    final t = CleanTask('p2', 'r1', 'Weekly task', 7, DateTime(2026, 12, 1));
+    expect(t.isDueOn(DateTime(2026, 12, 1)), isTrue); // one interval back
+    expect(t.isDueOn(DateTime(2026, 11, 24)), isTrue); // two intervals back
+    expect(t.isDueOn(DateTime(2026, 11, 30)), isFalse);
+    expect(t.isDueOn(DateTime(2026, 12, 2)), isFalse);
+  });
+
+  test('store projects tasks onto a day and counts a day\'s waiting tasks',
+      () {
+    final store = Store();
+    store.rooms = [Room('r1', 'Kitchen')];
+    // Next due 4 Dec (every 3 days) and 31 Dec (every 30 days).
+    final a = CleanTask('a', 'r1', 'Every 3 days', 3, DateTime(2026, 12, 1));
+    final b = CleanTask('b', 'r1', 'Monthly', 30, DateTime(2026, 12, 1));
+    store.tasks = [a, b];
+    expect(store.tasksDueOn(DateTime(2026, 12, 4)).map((t) => t.id), ['a']);
+    expect(store.tasksDueOn(DateTime(2026, 12, 7)).map((t) => t.id), ['a']);
+    expect(store.tasksDueOn(DateTime(2026, 12, 5)), isEmpty);
+    expect(
+        store.tasksDueOn(DateTime(2026, 12, 31)).map((t) => t.id), ['a', 'b']);
+    // The reminder's count: nothing waits before the first due date,
+    // then every task whose due date has arrived is waiting.
+    expect(store.dueCountOn(DateTime(2026, 12, 3)), 0);
+    expect(store.dueCountOn(DateTime(2026, 12, 4)), 1);
+    expect(store.dueCountOn(DateTime(2026, 12, 30)), 1);
+    expect(store.dueCountOn(DateTime(2026, 12, 31)), 2);
+  });
+
+  test('next reminder is today before the chosen time, tomorrow after',
+      () {
+    final store = Store();
+    store.reminderHour = 9;
+    store.reminderMinute = 30;
+    expect(store.nextReminderAt(DateTime(2026, 12, 7, 8, 0)),
+        DateTime(2026, 12, 7, 9, 30));
+    // Exactly at the chosen time counts as passed — fire tomorrow.
+    expect(store.nextReminderAt(DateTime(2026, 12, 7, 9, 30)),
+        DateTime(2026, 12, 8, 9, 30));
+    expect(store.nextReminderAt(DateTime(2026, 12, 7, 21, 5)),
+        DateTime(2026, 12, 8, 9, 30));
+  });
+
+  test('reminder text counts the waiting tasks', () {
+    expect(reminderBodyText(0), contains('only takes a minute'));
+    expect(reminderBodyText(1), '1 task needs cleaning today.');
+    expect(reminderBodyText(4), '4 tasks need cleaning today.');
+  });
+
   test('upcoming groups tasks by when they are due', () {
     final store = Store();
     store.rooms = [Room('r1', 'Kitchen')];
@@ -137,5 +202,33 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Add task'), findsOneWidget);
     expect(find.text('No tasks yet'), findsOneWidget);
+  });
+
+  testWidgets('settings shows the reminder switch and time', (tester) async {
+    await tester
+        .pumpWidget(MaterialApp(home: SettingsTab(store: Store())));
+    expect(find.text('Daily reminder'), findsOneWidget);
+    expect(find.byType(Switch), findsOneWidget);
+    expect(find.text('Reminder time'), findsOneWidget);
+    expect(find.text('9:00 AM'), findsOneWidget);
+  });
+
+  testWidgets('upcoming calendar shows the month and the selected day',
+      (tester) async {
+    final store = Store();
+    store.rooms = [Room('r1', 'Kitchen')];
+    final now = DateTime.now();
+    store.tasks = [
+      CleanTask('c1', 'r1', 'Mop the floor', 7,
+          now.subtract(const Duration(days: 7))), // due today
+    ];
+    await tester.pumpWidget(MaterialApp(home: UpcomingTab(store: store)));
+    expect(find.text('List'), findsOneWidget);
+    await tester.tap(find.text('Calendar'));
+    await tester.pumpAndSettle();
+    expect(find.text(monthTitle(now)), findsOneWidget);
+    // Today starts selected, with its due task listed underneath.
+    expect(find.text(dayTitle(now)), findsOneWidget);
+    expect(find.text('Mop the floor'), findsOneWidget);
   });
 }
