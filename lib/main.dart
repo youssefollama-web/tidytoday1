@@ -5,9 +5,16 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_timezone/flutter_timezone.dart';
+import 'package:timezone/data/latest.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
 
 final FlutterLocalNotificationsPlugin notifications =
     FlutterLocalNotificationsPlugin();
+
+/// Notification id of the daily reminder. Kept at 2 so an upgrade
+/// replaces the old periodic notification instead of doubling up.
+const int kReminderId = 2;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -18,6 +25,28 @@ void main() async {
     requestSoundPermission: false,
   );
   if (!kIsWeb) {
+    // The reminder is scheduled in the phone's own time zone, so the
+    // timezone database and the local zone must be ready before the
+    // store loads and (re)schedules it.
+    try {
+      tzdata.initializeTimeZones();
+      final name = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(name));
+    } catch (_) {
+      // Fall back to the zone whose current UTC offset matches the
+      // device's — close enough for a daily reminder, and never a crash.
+      try {
+        final offset = DateTime.now().timeZoneOffset.inMilliseconds;
+        for (final loc in tz.timeZoneDatabase.locations.values) {
+          if (loc.currentTimeZone.offset == offset) {
+            tz.setLocalLocation(loc);
+            break;
+          }
+        }
+      } catch (_) {
+        // tz.local stays UTC; the app still runs.
+      }
+    }
     try {
       await notifications.initialize(
           const InitializationSettings(android: androidInit, iOS: iosInit));
@@ -26,6 +55,23 @@ void main() async {
     }
   }
   runApp(const TidyApp());
+}
+
+/// Ask for the Android 13+ notification permission when notifications
+/// are not enabled yet. Called once onboarding is finished and on later
+/// app starts (see _TidyAppState); a no-op on web and other platforms.
+Future<void> ensureNotificationPermission() async {
+  if (kIsWeb) return;
+  try {
+    final android = notifications.resolvePlatformSpecificImplementation<
+        AndroidFlutterLocalNotificationsPlugin>();
+    if (android == null) return;
+    if (await android.areNotificationsEnabled() == false) {
+      await android.requestNotificationsPermission();
+    }
+  } catch (_) {
+    // Permission is a bonus; never block the app on it.
+  }
 }
 
 // ---------------------------------------------------------------- brand
@@ -128,6 +174,18 @@ class CleanTask {
       DateUtils.dateOnly(now).difference(DateUtils.dateOnly(nextDue)).inDays;
   bool isDue(DateTime now) => daysOverdue(now) >= 0;
 
+  /// Projected due-day check, used by the Upcoming calendar: the task
+  /// falls due on [day] when the gap between that day and its next due
+  /// date is a whole number of repeat intervals. The rule runs in both
+  /// directions, so days earlier in the month project backwards from
+  /// the next due date and the whole month is populated.
+  bool isDueOn(DateTime day) {
+    final diff = DateUtils.dateOnly(day)
+        .difference(DateUtils.dateOnly(nextDue))
+        .inDays;
+    return diff % intervalDays == 0;
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'roomId': roomId,
@@ -155,7 +213,9 @@ class Store extends ChangeNotifier {
   Map<String, List<String>> completionLog = {};
   int totalCompletions = 0;
   bool isPro = false;
+  bool reminderEnabled = true;
   int reminderHour = 9;
+  int reminderMinute = 0;
   String themeChoice = 'system'; // 'system' | 'light' | 'dark'
   bool ratingPromptShown = false;
   bool onboardingSeen = false;
@@ -188,7 +248,9 @@ class Store extends ChangeNotifier {
       }
       totalCompletions = j['totalCompletions'] ?? 0;
       isPro = j['isPro'] ?? false;
+      reminderEnabled = j['reminderEnabled'] ?? true;
       reminderHour = j['reminderHour'] ?? 9;
+      reminderMinute = j['reminderMinute'] ?? 0;
       themeChoice = j['themeChoice'] ?? 'system';
       ratingPromptShown = j['ratingPromptShown'] ?? false;
       onboardingSeen = j['onboardingSeen'] ?? false;
@@ -209,7 +271,9 @@ class Store extends ChangeNotifier {
           'completionLog': completionLog,
           'totalCompletions': totalCompletions,
           'isPro': isPro,
+          'reminderEnabled': reminderEnabled,
           'reminderHour': reminderHour,
+          'reminderMinute': reminderMinute,
           'themeChoice': themeChoice,
           'ratingPromptShown': ratingPromptShown,
           'onboardingSeen': onboardingSeen,
@@ -283,6 +347,33 @@ class Store extends ChangeNotifier {
     final due = tasks.where((t) => t.isDue(now)).toList();
     due.sort((a, b) => b.daysOverdue(now).compareTo(a.daysOverdue(now)));
     return due;
+  }
+
+  /// Tasks projected to fall due on [day] (see CleanTask.isDueOn).
+  List<CleanTask> tasksDueOn(DateTime day) =>
+      tasks.where((t) => t.isDueOn(day)).toList();
+
+  /// How many tasks will be waiting on [day] if nothing gets done
+  /// first: every task whose next due date is on or before that day.
+  /// This is the count the daily reminder announces for its day.
+  int dueCountOn(DateTime day) {
+    final d = DateUtils.dateOnly(day);
+    return tasks
+        .where((t) => !DateUtils.dateOnly(t.nextDue).isAfter(d))
+        .length;
+  }
+
+  /// The next moment the daily reminder should fire: today at the
+  /// chosen time if that is still ahead, otherwise tomorrow at the
+  /// chosen time.
+  DateTime nextReminderAt(DateTime now) {
+    var at = DateTime(
+        now.year, now.month, now.day, reminderHour, reminderMinute);
+    if (!at.isAfter(now)) {
+      at = DateTime(
+          now.year, now.month, now.day + 1, reminderHour, reminderMinute);
+    }
+    return at;
   }
 
   String roomName(String id) =>
@@ -380,7 +471,9 @@ class Store extends ChangeNotifier {
     completionLog = {};
     totalCompletions = 0;
     isPro = false;
+    reminderEnabled = true;
     reminderHour = 9;
+    reminderMinute = 0;
     themeChoice = 'system';
     ratingPromptShown = false;
     onboardingSeen = false;
@@ -406,12 +499,14 @@ class Store extends ChangeNotifier {
         DateTime.now().subtract(Duration(days: days))));
     await save();
     notifyListeners();
+    await scheduleReminder();
   }
 
   Future<void> deleteTask(CleanTask t) async {
     tasks.removeWhere((e) => e.id == t.id);
     await save();
     notifyListeners();
+    await scheduleReminder();
   }
 
   Future<void> addRoom(String name) async {
@@ -452,40 +547,81 @@ class Store extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setReminderHour(int h) async {
-    reminderHour = h;
+  Future<void> setReminderEnabled(bool v) async {
+    reminderEnabled = v;
     await save();
     notifyListeners();
     await scheduleReminder();
   }
 
+  Future<void> setReminderTime(int hour, int minute) async {
+    reminderHour = hour;
+    reminderMinute = minute;
+    await save();
+    notifyListeners();
+    await scheduleReminder();
+  }
+
+  /// (Re)schedule the daily reminder as a real zoned alarm at the
+  /// chosen time — not a 24-hour repeat from whenever the app last ran.
+  /// Called on load, on every data change and when the time or the
+  /// on/off switch changes; the previous pending notification is
+  /// cancelled first. The text announces how many tasks will be
+  /// waiting on the day the reminder fires, and
+  /// matchDateTimeComponents.time makes it repeat daily at that time.
   Future<void> scheduleReminder() async {
     if (kIsWeb) return;
-    // Daily reminder, re-registered on every app open and completion so the
-    // task count in the text stays fresh. (Hour-exact scheduling via
-    // zonedSchedule + device timezone is on the pre-launch list.)
     try {
-      await notifications.cancel(2);
-    } catch (_) {
-      return;
-    }
-    final dueCount = dueTasks(DateTime.now()).length;
-    await notifications.periodicallyShow(
-      2,
-      'TidyToday',
-      dueCount > 0
-          ? 'You have $dueCount cleaning task${dueCount == 1 ? '' : 's'} waiting today.'
-          : 'Check what needs cleaning today — it only takes a minute.',
-      RepeatInterval.daily,
-      const NotificationDetails(
+      await notifications.cancel(kReminderId);
+      if (!reminderEnabled) return;
+      final now = DateTime.now();
+      final fireAt = nextReminderAt(now);
+      final body = reminderBodyText(dueCountOn(fireAt));
+      final when = tz.TZDateTime(tz.local, fireAt.year, fireAt.month,
+          fireAt.day, fireAt.hour, fireAt.minute);
+      const details = NotificationDetails(
         android: AndroidNotificationDetails('daily', 'Daily reminder',
             importance: Importance.defaultImportance),
         iOS: DarwinNotificationDetails(),
-      ),
-      androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-    );
+      );
+      try {
+        await notifications.zonedSchedule(
+          kReminderId,
+          'TidyToday',
+          body,
+          when,
+          details,
+          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          matchDateTimeComponents: DateTimeComponents.time,
+        );
+      } catch (_) {
+        // Exact alarms can be refused (the Android 12+ exact-alarm
+        // permission is off) — fall back to an inexact alarm rather
+        // than no reminder at all.
+        await notifications.zonedSchedule(
+          kReminderId,
+          'TidyToday',
+          body,
+          when,
+          details,
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          matchDateTimeComponents: DateTimeComponents.time,
+        );
+      }
+    } catch (_) {
+      // Notifications are a bonus, never a blocker.
+    }
   }
 }
+
+/// The daily reminder's text for a given number of waiting tasks.
+String reminderBodyText(int count) => count > 0
+    ? '$count task${count == 1 ? '' : 's'} need${count == 1 ? 's' : ''} cleaning today.'
+    : 'Check what needs cleaning today — it only takes a minute.';
 
 // ---------------------------------------------------------------- app
 
@@ -500,7 +636,13 @@ class _TidyAppState extends State<TidyApp> {
   @override
   void initState() {
     super.initState();
-    store.load();
+    store.load().then((_) {
+      // Returning users who finished onboarding but never granted the
+      // notification permission get asked here, once per app start
+      // until it is enabled. First-run users are asked when they
+      // finish the welcome screens instead.
+      if (store.onboardingSeen) ensureNotificationPermission();
+    });
   }
 
   @override
@@ -706,7 +848,12 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     super.dispose();
   }
 
-  Future<void> _finish() => widget.store.markOnboardingSeen();
+  Future<void> _finish() async {
+    await widget.store.markOnboardingSeen();
+    // The walkthrough just promised free reminders — this is the
+    // moment to ask for the Android 13+ notification permission.
+    await ensureNotificationPermission();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1064,17 +1211,56 @@ class TodayTab extends StatelessWidget {
 
 // ---------------------------------------------------------------- upcoming
 
-/// Every task, grouped by when it is due: Overdue / Today / Tomorrow /
-/// Next 7 days / Later. Due and overdue rows get a Done button, so this
-/// tab doubles as a catch-up list.
-class UpcomingTab extends StatelessWidget {
+/// "December 2026" — the Upcoming calendar's month heading.
+String monthTitle(DateTime d) {
+  const months = [
+    'January', 'February', 'March', 'April', 'May', 'June', 'July',
+    'August', 'September', 'October', 'November', 'December'
+  ];
+  return '${months[d.month - 1]} ${d.year}';
+}
+
+/// "Tuesday, 9 December" — heading above the selected day's tasks.
+String dayTitle(DateTime d) {
+  const weekdays = [
+    'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday',
+    'Sunday'
+  ];
+  const months = [
+    'January', 'February', 'March', 'April', 'May', 'June', 'July',
+    'August', 'September', 'October', 'November', 'December'
+  ];
+  return '${weekdays[d.weekday - 1]}, ${d.day} ${months[d.month - 1]}';
+}
+
+/// The Upcoming tab in two views: the grouped List (Overdue / Today /
+/// Tomorrow / Next 7 days / Later) and a Calendar month grid that
+/// projects every task's rhythm across the month, so the exact upcoming
+/// days can be picked and inspected.
+class UpcomingTab extends StatefulWidget {
   final Store store;
   const UpcomingTab({super.key, required this.store});
+  @override
+  State<UpcomingTab> createState() => _UpcomingTabState();
+}
+
+class _UpcomingTabState extends State<UpcomingTab> {
+  int _view = 0; // 0 = list, 1 = calendar
+  late DateTime _month; // first day of the displayed month
+  late DateTime _selected;
+
+  Store get store => widget.store;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _month = DateTime(now.year, now.month);
+    _selected = DateUtils.dateOnly(now);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final now = DateTime.now();
-    final groups = store.upcomingGroups(now);
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(title: const Text('Upcoming')),
@@ -1101,21 +1287,52 @@ class UpcomingTab extends StatelessWidget {
                 ),
               ),
             )
-          : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          : Column(
               children: [
-                for (final (label, groupTasks) in groups) ...[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 18, 2, 6),
-                    child: Text(label,
-                        style: const TextStyle(
-                            fontSize: 15, fontWeight: FontWeight.w800)),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                  child: SegmentedButton<int>(
+                    segments: const [
+                      ButtonSegment(
+                          value: 0,
+                          icon: Icon(Icons.view_list_outlined),
+                          label: Text('List')),
+                      ButtonSegment(
+                          value: 1,
+                          icon: Icon(Icons.calendar_month_outlined),
+                          label: Text('Calendar')),
+                    ],
+                    selected: {_view},
+                    onSelectionChanged: (s) =>
+                        setState(() => _view = s.first),
                   ),
-                  for (final t in groupTasks) _row(context, t, now),
-                ],
-                const SizedBox(height: 24),
+                ),
+                Expanded(
+                    child: _view == 0
+                        ? _listView(context)
+                        : _calendarView(context)),
               ],
             ),
+    );
+  }
+
+  Widget _listView(BuildContext context) {
+    final now = DateTime.now();
+    final groups = store.upcomingGroups(now);
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+      children: [
+        for (final (label, groupTasks) in groups) ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 18, 2, 6),
+            child: Text(label,
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w800)),
+          ),
+          for (final t in groupTasks) _row(context, t, now),
+        ],
+        const SizedBox(height: 24),
+      ],
     );
   }
 
@@ -1145,6 +1362,192 @@ class UpcomingTab extends StatelessWidget {
           ]),
         ),
         trailing: od >= 0
+            ? FilledButton(
+                onPressed: () => completeTask(context, store, t),
+                child: const Text('Done'),
+              )
+            : null,
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------- calendar
+
+  void _shiftMonth(int delta) {
+    setState(() {
+      _month = DateTime(_month.year, _month.month + delta);
+      // Keep the selection inside the visible month.
+      if (_selected.year != _month.year ||
+          _selected.month != _month.month) {
+        final today = DateUtils.dateOnly(DateTime.now());
+        _selected =
+            (today.year == _month.year && today.month == _month.month)
+                ? today
+                : DateTime(_month.year, _month.month, 1);
+      }
+    });
+  }
+
+  Widget _calendarView(BuildContext context) {
+    final today = DateUtils.dateOnly(DateTime.now());
+    final scheme = Theme.of(context).colorScheme;
+    final first = DateTime(_month.year, _month.month, 1);
+    final daysInMonth = DateTime(_month.year, _month.month + 1, 0).day;
+    final leading = first.weekday - 1; // Monday-first grid
+    final dayTasks = store.tasksDueOn(_selected);
+    final canComplete = !_selected.isAfter(today);
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+      children: [
+        Row(children: [
+          IconButton(
+            icon: const Icon(Icons.chevron_left),
+            tooltip: 'Previous month',
+            onPressed: () => _shiftMonth(-1),
+          ),
+          Expanded(
+            child: Text(monthTitle(_month),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    fontSize: 16, fontWeight: FontWeight.w800)),
+          ),
+          IconButton(
+            icon: const Icon(Icons.chevron_right),
+            tooltip: 'Next month',
+            onPressed: () => _shiftMonth(1),
+          ),
+        ]),
+        const SizedBox(height: 2),
+        Row(children: [
+          for (final d in ['M', 'T', 'W', 'T', 'F', 'S', 'S'])
+            Expanded(
+              child: Center(
+                child: Text(d,
+                    style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurfaceVariant)),
+              ),
+            ),
+        ]),
+        const SizedBox(height: 4),
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 7, mainAxisExtent: 52),
+          itemCount: leading + daysInMonth,
+          itemBuilder: (context, i) {
+            if (i < leading) return const SizedBox();
+            final day =
+                DateTime(_month.year, _month.month, i - leading + 1);
+            return _dayCell(context, day, today);
+          },
+        ),
+        const SizedBox(height: 12),
+        Padding(
+          padding: const EdgeInsets.only(left: 2, bottom: 6),
+          child: Text(dayTitle(_selected),
+              style: const TextStyle(
+                  fontSize: 15, fontWeight: FontWeight.w800)),
+        ),
+        if (dayTasks.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(left: 2),
+            child: Text('Nothing due on this day.'),
+          ),
+        for (final t in dayTasks) _calendarRow(context, t, canComplete),
+        const SizedBox(height: 24),
+      ],
+    );
+  }
+
+  Widget _dayCell(BuildContext context, DateTime day, DateTime today) {
+    final count = store.tasksDueOn(day).length;
+    final isToday = day == today;
+    final isSelected = day == _selected;
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => setState(() => _selected = day),
+      child: Container(
+        margin: const EdgeInsets.all(2),
+        decoration: BoxDecoration(
+          color: isToday ? kBrandTeal : null,
+          border: isSelected && !isToday
+              ? Border.all(color: kBrandCoral, width: 2)
+              : null,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Text('${day.day}',
+                style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: isToday ? Colors.white : null)),
+            if (count > 0)
+              Container(
+                margin: const EdgeInsets.only(top: 2),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: isToday
+                      ? Colors.white.withOpacity(0.3)
+                      : kBrandCoral,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text('$count',
+                    style: const TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white)),
+              )
+            else
+              const SizedBox(height: 13),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _calendarRow(BuildContext context, CleanTask t, bool canComplete) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final (icon, color) = roomVisual(store.roomName(t.roomId));
+    return Card(
+      child: ListTile(
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        leading: CircleAvatar(
+          radius: 22,
+          backgroundColor: color.withOpacity(0.15),
+          child: Icon(icon, color: color),
+        ),
+        title:
+            Text(t.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(children: [
+            Chip(
+              label: const Text('Due'),
+              backgroundColor:
+                  dark ? const Color(0xFF574A12) : const Color(0xFFFDF3D3),
+              labelStyle: TextStyle(
+                  color: dark
+                      ? const Color(0xFFFFE082)
+                      : const Color(0xFF8A6D00),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700),
+              visualDensity: VisualDensity.compact,
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                  '${store.roomName(t.roomId)} · every ${t.intervalDays} day${t.intervalDays == 1 ? '' : 's'}',
+                  overflow: TextOverflow.ellipsis),
+            ),
+          ]),
+        ),
+        trailing: canComplete
             ? FilledButton(
                 onPressed: () => completeTask(context, store, t),
                 child: const Text('Done'),
@@ -1330,12 +1733,40 @@ class SettingsTab extends StatelessWidget {
           ),
         ),
         const Divider(),
-        const ListTile(
-          leading: Icon(Icons.notifications_active_outlined),
-          title: Text('Daily reminder'),
-          subtitle: Text(
-              'One gentle nudge a day with your task count — always free, never paywalled'),
+        ListTile(
+          leading: const Icon(Icons.notifications_active_outlined),
+          title: const Text('Daily reminder'),
+          subtitle: Text(store.reminderEnabled
+              ? 'One gentle nudge a day with your task count — always free, never paywalled'
+              : 'Off — turn it on for a gentle daily nudge'),
+          trailing: Switch(
+            value: store.reminderEnabled,
+            onChanged: (v) => store.setReminderEnabled(v),
+          ),
         ),
+        if (store.reminderEnabled)
+          ListTile(
+            leading: const Icon(Icons.schedule_outlined),
+            title: const Text('Reminder time'),
+            subtitle: const Text('When the daily nudge arrives'),
+            trailing: Text(
+              TimeOfDay(
+                      hour: store.reminderHour,
+                      minute: store.reminderMinute)
+                  .format(context),
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+            onTap: () async {
+              final picked = await showTimePicker(
+                context: context,
+                initialTime: TimeOfDay(
+                    hour: store.reminderHour, minute: store.reminderMinute),
+              );
+              if (picked != null) {
+                await store.setReminderTime(picked.hour, picked.minute);
+              }
+            },
+          ),
         const Divider(),
         ListTile(
           leading: const Icon(Icons.workspace_premium_outlined),
