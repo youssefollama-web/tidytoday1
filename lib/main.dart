@@ -57,10 +57,14 @@ ThemeData _tidyTheme(Brightness brightness) {
     ),
     cardTheme: CardTheme(
       elevation: 0,
-      margin: const EdgeInsets.symmetric(vertical: 5),
+      // v3: softer Base44-inspired cards — no border, bigger radius, a
+      // clean white surface on light mode so cards float on the page.
+      color: brightness == Brightness.light
+          ? Colors.white
+          : scheme.surfaceContainerLow,
+      margin: const EdgeInsets.symmetric(vertical: 6),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: scheme.outlineVariant.withOpacity(0.6)),
+        borderRadius: BorderRadius.circular(20),
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(
@@ -146,6 +150,9 @@ class Store extends ChangeNotifier {
   List<Room> rooms = [];
   List<CleanTask> tasks = [];
   Set<String> completionDays = {}; // 'yyyy-mm-dd' days with >=1 completion
+  // 'yyyy-mm-dd' -> ids of tasks completed that day. Only today's entry
+  // is read (for the Today progress count); older entries are pruned.
+  Map<String, List<String>> completionLog = {};
   int totalCompletions = 0;
   bool isPro = false;
   int reminderHour = 9;
@@ -174,6 +181,11 @@ class Store extends ChangeNotifier {
       rooms = (j['rooms'] as List).map((e) => Room.fromJson(e)).toList();
       tasks = (j['tasks'] as List).map((e) => CleanTask.fromJson(e)).toList();
       completionDays = (j['completionDays'] as List).cast<String>().toSet();
+      final rawLog = j['completionLog'];
+      if (rawLog is Map) {
+        completionLog = rawLog.map((k, v) =>
+            MapEntry(k as String, (v as List).cast<String>()));
+      }
       totalCompletions = j['totalCompletions'] ?? 0;
       isPro = j['isPro'] ?? false;
       reminderHour = j['reminderHour'] ?? 9;
@@ -194,6 +206,7 @@ class Store extends ChangeNotifier {
           'rooms': rooms.map((e) => e.toJson()).toList(),
           'tasks': tasks.map((e) => e.toJson()).toList(),
           'completionDays': completionDays.toList(),
+          'completionLog': completionLog,
           'totalCompletions': totalCompletions,
           'isPro': isPro,
           'reminderHour': reminderHour,
@@ -275,13 +288,103 @@ class Store extends ChangeNotifier {
   String roomName(String id) =>
       rooms.firstWhere((r) => r.id == id, orElse: () => Room('', '')).name;
 
+  String _dayKey(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
   Future<void> markDone(CleanTask t) async {
-    t.lastDone = DateTime.now();
+    final now = DateTime.now();
+    t.lastDone = now;
     totalCompletions++;
-    final d = DateTime.now();
-    completionDays.add(
-        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}');
+    final key = _dayKey(now);
+    completionDays.add(key);
+    // Remember which tasks were finished today so the Today hero can
+    // show "X of Y done today" even after a restart. Past days are
+    // pruned — only today's entry is ever read.
+    final todays = completionLog.putIfAbsent(key, () => []);
+    if (!todays.contains(t.id)) todays.add(t.id);
+    completionLog.removeWhere((k, _) => k != key);
     await save();
+    notifyListeners();
+    await scheduleReminder();
+  }
+
+  /// Tasks completed today that still exist (a task deleted after being
+  /// completed no longer counts toward today's progress).
+  int completedTodayCount(DateTime now) {
+    final ids = completionLog[_dayKey(now)] ?? const <String>[];
+    final existing = tasks.map((t) => t.id).toSet();
+    return ids.where(existing.contains).length;
+  }
+
+  /// Everything that was on today's plate: what is still due plus what
+  /// has already been completed today.
+  int dueTodayTotal(DateTime now) =>
+      completedTodayCount(now) + dueTasks(now).length;
+
+  /// Tasks grouped for the Upcoming tab, in display order. Only
+  /// non-empty groups come back; inside a group, most urgent first.
+  List<(String, List<CleanTask>)> upcomingGroups(DateTime now) {
+    final sorted = [...tasks]
+      ..sort((a, b) => b.daysOverdue(now).compareTo(a.daysOverdue(now)));
+    final groups = <String, List<CleanTask>>{
+      'Overdue': [],
+      'Today': [],
+      'Tomorrow': [],
+      'Next 7 days': [],
+      'Later': [],
+    };
+    for (final t in sorted) {
+      final od = t.daysOverdue(now);
+      final key = od > 0
+          ? 'Overdue'
+          : od == 0
+              ? 'Today'
+              : od == -1
+                  ? 'Tomorrow'
+                  : od >= -7
+                      ? 'Next 7 days'
+                      : 'Later';
+      groups[key]!.add(t);
+    }
+    return [
+      for (final e in groups.entries)
+        if (e.value.isNotEmpty) (e.key, e.value)
+    ];
+  }
+
+  /// Restore the seeded starter home (5 rooms, 22 tasks) and clear the
+  /// completion history that belonged to the old home. Settings (theme,
+  /// Pro, onboarding) are kept.
+  Future<void> resetToStarterHome() async {
+    rooms = [];
+    tasks = [];
+    completionDays = {};
+    completionLog = {};
+    totalCompletions = 0;
+    _seed();
+    await save();
+    notifyListeners();
+    await scheduleReminder();
+  }
+
+  /// Wipe everything: the saved state is deleted and the store returns
+  /// to first-run defaults, so the app shows onboarding again. The
+  /// starter home is re-seeded in memory (exactly what a fresh install
+  /// loads) and is only persisted once onboarding is finished.
+  Future<void> eraseEverything() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('tidy_state_v1');
+    rooms = [];
+    tasks = [];
+    completionDays = {};
+    completionLog = {};
+    totalCompletions = 0;
+    isPro = false;
+    reminderHour = 9;
+    themeChoice = 'system';
+    ratingPromptShown = false;
+    onboardingSeen = false;
+    _seed();
     notifyListeners();
     await scheduleReminder();
   }
@@ -289,8 +392,7 @@ class Store extends ChangeNotifier {
   int get streak {
     var s = 0;
     var day = DateTime.now();
-    bool has(DateTime d) => completionDays.contains(
-        '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}');
+    bool has(DateTime d) => completionDays.contains(_dayKey(d));
     if (!has(day)) day = day.subtract(const Duration(days: 1));
     while (has(day)) {
       s++;
@@ -436,12 +538,14 @@ class _HomeScreenState extends State<HomeScreen> {
     final pages = [
       TodayTab(store: store),
       RoomsTab(store: store),
+      UpcomingTab(store: store),
       SettingsTab(store: store),
     ];
     return Scaffold(
       body: pages[tab],
-      // One big, obvious way in: the same Add button on Today and My Home.
-      floatingActionButton: tab == 2
+      // One big, obvious way in: the same Add button on Today, My Home
+      // and Upcoming — everywhere except Settings.
+      floatingActionButton: tab == 3
           ? null
           : FloatingActionButton.extended(
               onPressed: () => showAddTaskDialog(context, store),
@@ -463,6 +567,10 @@ class _HomeScreenState extends State<HomeScreen> {
               icon: Icon(Icons.home_work_outlined),
               selectedIcon: Icon(Icons.home_work),
               label: 'My Home'),
+          NavigationDestination(
+              icon: Icon(Icons.upcoming_outlined),
+              selectedIcon: Icon(Icons.upcoming),
+              label: 'Upcoming'),
           NavigationDestination(
               icon: Icon(Icons.settings_outlined),
               selectedIcon: Icon(Icons.settings),
@@ -505,19 +613,42 @@ Future<void> showAddTaskDialog(BuildContext context, Store store,
               controller: ctrl,
               autofocus: true,
               decoration: const InputDecoration(labelText: 'Task name')),
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
+          // Repeat interval: quick chips for the common rhythms plus a
+          // −/+ stepper for any value from 1 to 90 days. Both controls
+          // drive the same [days] value, so they always stay in sync.
           Row(children: [
             const Text('Repeat every'),
-            const SizedBox(width: 8),
-            DropdownButton<int>(
-              value: days,
-              items: [1, 2, 3, 4, 5, 7, 10, 14, 21, 30, 60, 90]
-                  .map((d) =>
-                      DropdownMenuItem(value: d, child: Text('$d days')))
-                  .toList(),
-              onChanged: (v) => setS(() => days = v ?? 7),
+            const Spacer(),
+            IconButton(
+              icon: const Icon(Icons.remove_circle_outline),
+              onPressed:
+                  days > 1 ? () => setS(() => days--) : null,
+            ),
+            SizedBox(
+              width: 64,
+              child: Text('$days day${days == 1 ? '' : 's'}',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontWeight: FontWeight.w700)),
+            ),
+            IconButton(
+              icon: const Icon(Icons.add_circle_outline),
+              onPressed:
+                  days < 90 ? () => setS(() => days++) : null,
             ),
           ]),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final d in [1, 3, 7, 14, 30, 60, 90])
+                ChoiceChip(
+                  label: Text('${d}d'),
+                  selected: days == d,
+                  onSelected: (_) => setS(() => days = d),
+                ),
+            ],
+          ),
         ]),
         actions: [
           TextButton(
@@ -681,18 +812,18 @@ class StatusChip extends StatelessWidget {
     final (String label, Color bg, Color fg) = daysOverdue > 0
         ? (
             '$daysOverdue day${daysOverdue == 1 ? '' : 's'} overdue',
-            dark ? const Color(0xFF5A2320) : const Color(0xFFFDE3DC),
+            dark ? const Color(0xFF5A2320) : const Color(0xFFFCE8E2),
             dark ? const Color(0xFFFFB4A8) : const Color(0xFFB3261E)
           )
         : daysOverdue == 0
             ? (
                 'Due today',
-                dark ? const Color(0xFF574A12) : const Color(0xFFFCEFC7),
-                dark ? const Color(0xFFFFE082) : const Color(0xFF7A5C00)
+                dark ? const Color(0xFF574A12) : const Color(0xFFFDF3D3),
+                dark ? const Color(0xFFFFE082) : const Color(0xFF8A6D00)
               )
             : (
                 'Due in ${-daysOverdue} day${daysOverdue == -1 ? '' : 's'}',
-                dark ? const Color(0xFF14423C) : const Color(0xFFE2EFE9),
+                dark ? const Color(0xFF14423C) : const Color(0xFFE6F2ED),
                 dark ? const Color(0xFF8FE3D0) : const Color(0xFF0B5B52)
               );
     return Chip(
@@ -706,6 +837,58 @@ class StatusChip extends StatelessWidget {
 
 // ---------------------------------------------------------------- today
 
+/// "MONDAY 7 DECEMBER" — the date line at the top of the Today tab.
+String todayLabel(DateTime d) {
+  const weekdays = [
+    'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY',
+    'SUNDAY'
+  ];
+  const months = [
+    'JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY',
+    'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'
+  ];
+  return '${weekdays[d.weekday - 1]} ${d.day} ${months[d.month - 1]}';
+}
+
+/// Mark a task done, confirm with a snackbar, and — once, after the 7th
+/// completed task — ask for a rating. Shared by Today and Upcoming.
+Future<void> completeTask(
+    BuildContext context, Store store, CleanTask t) async {
+  await store.markDone(t);
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Done — ${t.name}. Nice work!')));
+  // One-time rating ask, after the 7th completed task — the moment the
+  // habit has actually formed.
+  if (store.totalCompletions == 7 && !store.ratingPromptShown) {
+    await store.markRatingPromptShown();
+    if (context.mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (c) => AlertDialog(
+          icon: const Icon(Icons.favorite, color: kBrandCoral, size: 36),
+          title: const Text('Enjoying TidyToday?'),
+          content: const Text(
+              'You have kept your home on schedule for 7 tasks. A quick rating helps other busy people find the app.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(c),
+                child: const Text('Not yet')),
+            FilledButton(
+                onPressed: () {
+                  Navigator.pop(c);
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text(
+                          'Thank you! Ratings open when the app is live in the store.')));
+                },
+                child: const Text('Rate it')),
+          ],
+        ),
+      );
+    }
+  }
+}
+
 class TodayTab extends StatelessWidget {
   final Store store;
   const TodayTab({super.key, required this.store});
@@ -715,6 +898,8 @@ class TodayTab extends StatelessWidget {
     final now = DateTime.now();
     final due = store.dueTasks(now);
     final scheme = Theme.of(context).colorScheme;
+    final doneToday = store.completedTodayCount(now);
+    final totalToday = store.dueTodayTotal(now);
     return Scaffold(
       appBar: AppBar(
         title: Row(children: [
@@ -732,13 +917,25 @@ class TodayTab extends StatelessWidget {
         ]),
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
         children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 2, bottom: 10),
+            child: Text(
+              todayLabel(now),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.4,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
           // Gradient hero with the three numbers that matter.
           Container(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(22),
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(20),
+              borderRadius: BorderRadius.circular(24),
               gradient: const LinearGradient(
                 colors: [Color(0xFF0F766E), Color(0xFF0B5B52)],
                 begin: Alignment.topLeft,
@@ -769,6 +966,34 @@ class TodayTab extends StatelessWidget {
                     _heroStat('${store.totalCompletions}', 'tasks done'),
                   ],
                 ),
+                if (totalToday > 0) ...[
+                  const SizedBox(height: 18),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text('$doneToday of $totalToday done today',
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700)),
+                      Text(
+                          '${(doneToday * 100 / totalToday).round()}%',
+                          style: TextStyle(
+                              color: Colors.white.withOpacity(0.85),
+                              fontWeight: FontWeight.w700)),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: doneToday / totalToday,
+                      minHeight: 6,
+                      backgroundColor: Colors.white.withOpacity(0.25),
+                      valueColor:
+                          const AlwaysStoppedAnimation<Color>(Colors.white),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -794,7 +1019,7 @@ class TodayTab extends StatelessWidget {
             return Card(
               child: ListTile(
                 contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                 leading: CircleAvatar(
                   radius: 22,
                   backgroundColor: color.withOpacity(0.15),
@@ -803,56 +1028,20 @@ class TodayTab extends StatelessWidget {
                 title: Text(t.name,
                     style: const TextStyle(fontWeight: FontWeight.w700)),
                 subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 4),
+                  padding: const EdgeInsets.only(top: 6),
                   child: Row(children: [
                     StatusChip(daysOverdue: od),
                     const SizedBox(width: 8),
+                    // Room name only — the chip already says when it is
+                    // due, and "Kitchen · every 3 days" truncated badly.
                     Flexible(
-                      child: Text(
-                          '${store.roomName(t.roomId)} · every ${t.intervalDays} days',
+                      child: Text(store.roomName(t.roomId),
                           overflow: TextOverflow.ellipsis),
                     ),
                   ]),
                 ),
                 trailing: FilledButton(
-                  onPressed: () async {
-                    await store.markDone(t);
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                        content: Text('Done — ${t.name}. Nice work!')));
-                    // One-time rating ask, after the 7th completed task —
-                    // the moment the habit has actually formed.
-                    if (store.totalCompletions == 7 &&
-                        !store.ratingPromptShown) {
-                      await store.markRatingPromptShown();
-                      if (context.mounted) {
-                        await showDialog<void>(
-                          context: context,
-                          builder: (c) => AlertDialog(
-                            icon: const Icon(Icons.favorite,
-                                color: kBrandCoral, size: 36),
-                            title: const Text('Enjoying TidyToday?'),
-                            content: const Text(
-                                'You have kept your home on schedule for 7 tasks. A quick rating helps other busy people find the app.'),
-                            actions: [
-                              TextButton(
-                                  onPressed: () => Navigator.pop(c),
-                                  child: const Text('Not yet')),
-                              FilledButton(
-                                  onPressed: () {
-                                    Navigator.pop(c);
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                            content: Text(
-                                                'Thank you! Ratings open when the app is live in the store.')));
-                                  },
-                                  child: const Text('Rate it')),
-                            ],
-                          ),
-                        );
-                      }
-                    }
-                  },
+                  onPressed: () => completeTask(context, store, t),
                   child: const Text('Done'),
                 ),
               ),
@@ -873,6 +1062,99 @@ class TodayTab extends StatelessWidget {
       ]);
 }
 
+// ---------------------------------------------------------------- upcoming
+
+/// Every task, grouped by when it is due: Overdue / Today / Tomorrow /
+/// Next 7 days / Later. Due and overdue rows get a Done button, so this
+/// tab doubles as a catch-up list.
+class UpcomingTab extends StatelessWidget {
+  final Store store;
+  const UpcomingTab({super.key, required this.store});
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now();
+    final groups = store.upcomingGroups(now);
+    final scheme = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Upcoming')),
+      body: store.tasks.isEmpty
+          ? Padding(
+              padding: const EdgeInsets.all(20),
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(28),
+                  child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.event_note_outlined,
+                            size: 44, color: scheme.primary),
+                        const SizedBox(height: 10),
+                        const Text('No tasks yet',
+                            style: TextStyle(
+                                fontSize: 17, fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 4),
+                        const Text(
+                            'Tap the big + Add task button to create your first one.',
+                            textAlign: TextAlign.center),
+                      ]),
+                ),
+              ),
+            )
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+              children: [
+                for (final (label, groupTasks) in groups) ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 18, 2, 6),
+                    child: Text(label,
+                        style: const TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w800)),
+                  ),
+                  for (final t in groupTasks) _row(context, t, now),
+                ],
+                const SizedBox(height: 24),
+              ],
+            ),
+    );
+  }
+
+  Widget _row(BuildContext context, CleanTask t, DateTime now) {
+    final od = t.daysOverdue(now);
+    final (icon, color) = roomVisual(store.roomName(t.roomId));
+    return Card(
+      child: ListTile(
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        leading: CircleAvatar(
+          radius: 22,
+          backgroundColor: color.withOpacity(0.15),
+          child: Icon(icon, color: color),
+        ),
+        title:
+            Text(t.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Row(children: [
+            StatusChip(daysOverdue: od),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(store.roomName(t.roomId),
+                  overflow: TextOverflow.ellipsis),
+            ),
+          ]),
+        ),
+        trailing: od >= 0
+            ? FilledButton(
+                onPressed: () => completeTask(context, store, t),
+                child: const Text('Done'),
+              )
+            : null,
+      ),
+    );
+  }
+}
+
 // ---------------------------------------------------------------- rooms
 
 class RoomsTab extends StatelessWidget {
@@ -891,7 +1173,7 @@ class RoomsTab extends StatelessWidget {
         ),
       ]),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
         children: [
           for (final room in store.rooms) ...[
             Padding(
@@ -1072,8 +1354,84 @@ class SettingsTab extends StatelessWidget {
           subtitle: Text(
               'Everything stays on your phone. Reminders are free forever — that is the deal.'),
         ),
+        const Divider(),
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: Text('Your data',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800)),
+        ),
+        ListTile(
+          leading: const Icon(Icons.restart_alt),
+          title: const Text('Reset to starter home'),
+          subtitle: const Text(
+              'Bring back the original 5 rooms and 23 tasks. Your current rooms, tasks and history are replaced.'),
+          onTap: () => _confirmReset(context),
+        ),
+        ListTile(
+          leading: Icon(Icons.delete_forever_outlined,
+              color: Theme.of(context).colorScheme.error),
+          title: Text('Erase everything',
+              style:
+                  TextStyle(color: Theme.of(context).colorScheme.error)),
+          subtitle: const Text(
+              'Delete all rooms, tasks and history from this phone. The app starts again from the welcome screens.'),
+          onTap: () => _confirmErase(context),
+        ),
+        const SizedBox(height: 16),
       ]),
     );
+  }
+
+  Future<void> _confirmReset(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Reset to starter home?'),
+        content: const Text(
+            'Your current rooms and tasks will be replaced by the original starter home — 5 rooms and 23 tasks — and your completion history will be cleared. This cannot be undone.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Reset')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await store.resetToStarterHome();
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Starter home restored. Welcome back!')));
+      }
+    }
+  }
+
+  Future<void> _confirmErase(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Erase everything?'),
+        content: const Text(
+            'All rooms, tasks, history and settings stored on this phone will be deleted. The app will start again from the welcome screens, like a fresh install. This cannot be undone.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              style: FilledButton.styleFrom(
+                  backgroundColor: Theme.of(c).colorScheme.error),
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Erase')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      // No snackbar afterwards: erasing flips the app back to the
+      // onboarding screens, so this tab is gone by the time it returns.
+      await store.eraseEverything();
+    }
   }
 }
 
